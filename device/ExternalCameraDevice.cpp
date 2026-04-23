@@ -26,6 +26,8 @@
 #include <linux/videodev2.h>
 #include <regex>
 #include <set>
+#include <cutils/properties.h>
+#include <metadata_utils.h>
 
 namespace android {
 namespace hardware {
@@ -81,13 +83,37 @@ const std::regex kDevicePathRE("/dev/video([0-9]+)");
 std::string ExternalCameraDevice::kDeviceVersion = "1.1";
 
 ExternalCameraDevice::ExternalCameraDevice(const std::string& devicePath,
-                                           const ExternalCameraConfig& config)
-    : mCameraId("-1"), mDevicePath(devicePath), mCfg(config) {
-    std::smatch sm;
-    if (std::regex_match(mDevicePath, sm, kDevicePathRE)) {
-        mCameraId = std::to_string(mCfg.cameraIdOffset + std::stoi(sm[1]));
+                                           const ExternalCameraConfig& config,std::string cameraId)
+    : mCameraId(""), mDevicePath(devicePath), mCfg(config) {
+
+    // Validate camera ID
+    bool isValidId = true;
+    if (cameraId.empty()) {
+        isValidId = false;
     } else {
-        ALOGE("%s: device path match failed for %s", __FUNCTION__, mDevicePath.c_str());
+        for (char c : cameraId) {
+            if (!isdigit(c)) {
+                isValidId = false;
+                break;
+            }
+        }
+    }
+
+    if (!isValidId) {
+        ALOGW("%s: Invalid camera ID '%s', falling back to default ID",
+              __FUNCTION__, cameraId.c_str());
+        // Calculate default ID based on device path
+        const char* devName = devicePath.c_str();
+        const char* lastSlash = strrchr(devName, '/');
+        if (lastSlash != nullptr) {
+            devName = lastSlash + 1;
+        }
+        if (strncmp("video", devName, 5) == 0) {
+            devName += 5;  // Skip "video" prefix
+        }
+        mCameraId = std::to_string(mCfg.cameraIdOffset + atoi(devName));
+    } else {
+        mCameraId = cameraId;
     }
 }
 
@@ -120,7 +146,10 @@ ndk::ScopedAStatus ExternalCameraDevice::getResourceCost(CameraResourceCost* _ai
         return fromStatus(Status::ILLEGAL_ARGUMENT);
     }
 
-    _aidl_return->resourceCost = 100;
+    int32_t resourceCost = property_get_int32("persist.vendor.camera.cost", /*default*/10);
+
+    _aidl_return->resourceCost = resourceCost;
+
     return fromStatus(Status::OK);
 }
 
@@ -131,7 +160,7 @@ ndk::ScopedAStatus ExternalCameraDevice::isStreamCombinationSupported(
         return fromStatus(Status::INTERNAL_ERROR);
     }
     Status s = ExternalCameraDeviceSession::isStreamCombinationSupported(in_streams,
-                                                                         mSupportedFormats, mCfg);
+                                                                         mSupportedAddFormats, mCfg);
     *_aidl_return = s == Status::OK;
     return fromStatus(Status::OK);
 }
@@ -177,7 +206,7 @@ ndk::ScopedAStatus ExternalCameraDevice::open(
         return fromStatus(Status::INTERNAL_ERROR);
     }
 
-    session = createSession(in_callback, mCfg, mSupportedFormats, mCroppingType,
+    session = createSession(in_callback, mCfg, mSupportedFormats, mSupportedAddFormats, mCroppingType,
                             mCameraCharacteristics, mCameraId, std::move(fd));
     if (session == nullptr) {
         ALOGE("%s: camera device session allocation failed", __FUNCTION__);
@@ -213,11 +242,13 @@ ndk::ScopedAStatus ExternalCameraDevice::getTorchStrengthLevel(int32_t*) {
 
 std::shared_ptr<ExternalCameraDeviceSession> ExternalCameraDevice::createSession(
         const std::shared_ptr<ICameraDeviceCallback>& cb, const ExternalCameraConfig& cfg,
-        const std::vector<SupportedV4L2Format>& sortedFormats, const CroppingType& croppingType,
+        const std::vector<SupportedV4L2Format>& sortedFormats,
+        const std::vector<SupportedV4L2Format>& sortedAddFormats,
+        const CroppingType& croppingType,
         const common::V1_0::helper::CameraMetadata& chars, const std::string& cameraId,
         unique_fd v4l2Fd) {
     return ndk::SharedRefBase::make<ExternalCameraDeviceSession>(
-            cb, cfg, sortedFormats, croppingType, chars, cameraId, std::move(v4l2Fd));
+            cb, cfg, sortedFormats, sortedAddFormats, croppingType, chars, cameraId, std::move(v4l2Fd));
 }
 
 bool ExternalCameraDevice::isInitFailed() {
@@ -482,7 +513,16 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     const uint8_t opticalStabilizationMode = ANDROID_LENS_OPTICAL_STABILIZATION_MODE_OFF;
     UPDATE(ANDROID_LENS_INFO_AVAILABLE_OPTICAL_STABILIZATION, &opticalStabilizationMode, 1);
 
-    const uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
+    uint8_t facing = ANDROID_LENS_FACING_EXTERNAL;
+    if (mCameraId == "0")
+    {
+       facing = ANDROID_LENS_FACING_BACK;
+    }else if (mCameraId == "1"){
+       facing = ANDROID_LENS_FACING_FRONT;
+    }else{
+       facing = ANDROID_LENS_FACING_EXTERNAL;
+    }
+
     UPDATE(ANDROID_LENS_FACING, &facing, 1);
 
     // android.noiseReduction
@@ -523,7 +563,7 @@ status_t ExternalCameraDevice::initDefaultCharsKeys(
     UPDATE(ANDROID_SCALER_CROPPING_TYPE, &croppingType, 1);
 
     const int32_t testPatternModes[] = {ANDROID_SENSOR_TEST_PATTERN_MODE_OFF,
-                                        ANDROID_SENSOR_TEST_PATTERN_MODE_SOLID_COLOR};
+                                        ANDROID_SENSOR_TEST_PATTERN_MODE_COLOR_BARS};
     UPDATE(ANDROID_SENSOR_AVAILABLE_TEST_PATTERN_MODES, testPatternModes,
            ARRAY_SIZE(testPatternModes));
 
@@ -893,7 +933,7 @@ status_t ExternalCameraDevice::initOutputCharsKeysByFormat(
         }
     }
     trimSupportedFormats(mCroppingType, &supportedFormatsAdd);
-    mSupportedFormats = supportedFormatsAdd;
+    mSupportedAddFormats = supportedFormatsAdd;
 
     std::vector<int32_t> streamConfigurations;
     std::vector<int64_t> minFrameDurations;
@@ -973,10 +1013,17 @@ status_t ExternalCameraDevice::calculateMinFps(
 
     std::vector<int32_t> fpsRanges;
     // FPS ranges
-    for (const auto& framerate : framerates) {
-        // Empirical: webcams often have close to 2x fps error and cannot support fixed fps range
-        fpsRanges.push_back(framerate / 2);
-        fpsRanges.push_back(framerate);
+    if (framerates.find(30) != framerates.end()) {
+        fpsRanges.push_back(15);
+        fpsRanges.push_back(30);
+    } else {
+        int i = 0;
+        for (const auto& framerate : framerates) {
+            // Empirical: webcams often have close to 2x fps error and cannot support fixed fps range
+            fpsRanges.push_back(framerate / 2);
+            fpsRanges.push_back(framerate);
+            ALOGV("%s: framerate[%d] = %d", __FUNCTION__, i++, framerate);
+        }
     }
     minFps /= 2;
     if (0 == minFps)
@@ -1217,6 +1264,47 @@ binder_status_t ExternalCameraDevice::dump(int fd, const char** args, uint32_t n
 
     return session->dump(fd, args, numArgs);
 }
+
+#ifdef CAMERA_V3_SUPPORT
+
+// V3 method implementations
+ndk::ScopedAStatus ExternalCameraDevice::constructDefaultRequestSettings(
+        RequestTemplate in_type,
+        CameraMetadata* _aidl_return) {
+    // For external camera, delegate to the session's constructDefaultRequestSettings
+    std::shared_ptr<ExternalCameraDeviceSession> session = mSession.lock();
+    if (session == nullptr) {
+        ALOGE("%s: No active session available", __FUNCTION__);
+        return fromStatus(Status::INTERNAL_ERROR);
+    }
+    return session->constructDefaultRequestSettings(in_type, _aidl_return);
+}
+
+ndk::ScopedAStatus ExternalCameraDevice::isStreamCombinationWithSettingsSupported(
+        const StreamConfiguration& in_streams, bool* _aidl_return) {
+    // For external camera, delegate to the existing method
+    return isStreamCombinationSupported(in_streams, _aidl_return);
+}
+
+ndk::ScopedAStatus ExternalCameraDevice::getSessionCharacteristics(
+        const StreamConfiguration& in_sessionConfig, CameraMetadata* _aidl_return) {
+
+    CameraMetadataMap sessionMetadata;
+    camera_metadata_entry_t getZoomRatioRange = mCameraCharacteristics.find(ANDROID_CONTROL_ZOOM_RATIO_RANGE);
+    sessionMetadata[ANDROID_CONTROL_ZOOM_RATIO_RANGE] = getZoomRatioRange;
+
+    camera_metadata_entry_t getScalerAvailableMaxDigitalZoom = mCameraCharacteristics.find(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+    sessionMetadata[ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM] = getScalerAvailableMaxDigitalZoom;
+
+    auto maybeMetadata = serializeCameraMetadataMap(sessionMetadata);
+    if (!maybeMetadata.has_value()) {
+        ALOGE("%s: Failed to serialize metadata", __FUNCTION__);
+        return fromStatus(Status::INTERNAL_ERROR);
+    }
+    _aidl_return->metadata = std::move(maybeMetadata.value().metadata);
+    return ScopedAStatus::ok();
+}
+#endif // CAMERA_V3_SUPPORT
 
 }  // namespace implementation
 }  // namespace device

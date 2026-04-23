@@ -66,6 +66,34 @@
 
 //#define DUMP_YUV
 
+#define DMA_BUF_SYNC_READ      (1 << 0)
+#define DMA_BUF_SYNC_WRITE     (2 << 0)
+#define DMA_BUF_SYNC_RW        (DMA_BUF_SYNC_READ | DMA_BUF_SYNC_WRITE)
+#define DMA_BUF_SYNC_START     (0 << 2)
+#define DMA_BUF_SYNC_END       (1 << 2)
+
+struct dma_buf_sync {
+	__u64 flags;
+};
+
+#define DMA_BUF_BASE		'b'
+#define DMA_BUF_IOCTL_SYNC	_IOW(DMA_BUF_BASE, 0, struct dma_buf_sync)
+
+
+int dma_sync_device_to_cpu(int fd) {
+    struct dma_buf_sync sync = {0};
+
+    sync.flags = DMA_BUF_SYNC_START | DMA_BUF_SYNC_RW;
+    return ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
+int dma_sync_cpu_to_device(int fd) {
+    struct dma_buf_sync sync = {0};
+
+    sync.flags = DMA_BUF_SYNC_END | DMA_BUF_SYNC_RW;
+    return ioctl(fd, DMA_BUF_IOCTL_SYNC, &sync);
+}
+
 typedef struct Camerawindow {
     int left;
     int right;
@@ -180,6 +208,7 @@ using ::aidl::android::hardware::camera::device::StreamType;
 using ::aidl::android::hardware::graphics::common::Dataspace;
 using ::android::hardware::camera::common::V1_0::helper::ExifUtils;
 using ::aidl::android::hardware::graphics::common::PixelFormat;
+using camera2::RgaCropScale;
 
 // Static instances
 const int HdmiDeviceSession::kMaxProcessedStream;
@@ -226,7 +255,6 @@ void HdmiDeviceSession::createPreviewBuffer(){
     param.width = tempWidth;
     param.height = tempHeight;
     param.format = HAL_PIXEL_FORMAT_YCrCb_NV12;
-    RockchipRga& rkRga(RockchipRga::get());
     for(int i = 0; i< mCfg.numVideoBuffers; i ++){
         int cached_handle = mFormatConvertThread->mMapGraphicBufferRgaHandle[i];
         if (cached_handle != 0)
@@ -236,8 +264,8 @@ void HdmiDeviceSession::createPreviewBuffer(){
         }
         sp<GraphicBuffer> buffer = GraphicBuffer_Init(tempWidth, tempHeight, HAL_PIXEL_FORMAT_YCrCb_NV12);
         int fd = -1;
-        int ret = rkRga.RkRgaGetBufferFd(buffer->handle, &fd);
-        if (ret){
+        fd = RgaCropScale::GetHandleFd(buffer->handle);
+        if (fd <= 0){
             ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(buffer->handle));
         }
         int handle = importbuffer_fd(fd, &param);
@@ -1458,7 +1486,7 @@ int HdmiDeviceSession::configureV4l2StreamLocked(SupportedV4L2Format& v4l2Fmt,
 
         FD_ZERO(&fds);
         FD_SET(mV4l2Fd.get(), &fds);
-        tv.tv_sec = 2;
+        tv.tv_sec = 1;
         ALOGV("@%s(%d) select time begin ",__FUNCTION__,__LINE__);
         ts = select(mV4l2Fd.get() + 1, &fds, NULL, NULL, &tv);
         ALOGV("@%s(%d) select time done.",__FUNCTION__,__LINE__);
@@ -1494,7 +1522,7 @@ std::unique_ptr<V4L2Frame> HdmiDeviceSession::dequeueV4l2FrameLocked(nsecs_t* sh
 
     FD_ZERO(&fds);
     FD_SET(mV4l2Fd.get(), &fds);
-    tv.tv_sec = 2;
+    tv.tv_sec = 1;
     std::unique_ptr<V4L2Frame> ret = nullptr;
     if (shutterTs == nullptr) {
         ALOGE("%s: shutterTs must not be null!", __FUNCTION__);
@@ -1717,7 +1745,6 @@ Status HdmiDeviceSession::importRequestLockedImpl(
             }
         }
     }
-    RockchipRga& rkRga(RockchipRga::get());
     for (size_t i = 0; i < numOutputBufs; i++) {
         std::unordered_map<int,buffer_handle_t> streamBufs =  mMapReqBuffers[request.outputBuffers[i].streamId];
         std::unordered_map<int,int> streamBufsRgaHandle =  mMapReqBuffersRgaHandler[request.outputBuffers[i].streamId];
@@ -1730,7 +1757,7 @@ Status HdmiDeviceSession::importRequestLockedImpl(
             //const native_handle_t* nh =(const native_handle_t*) allBufPtrs[i];
 
             int fd;
-            int ret = rkRga.RkRgaGetBufferFd(*allBufPtrs[i], &fd);
+            fd = RgaCropScale::GetHandleFd(*allBufPtrs[i]);
             im_handle_param_t param;
             if (stream.format == PixelFormat::YCRCB_420_SP)
                 param.format = HAL_PIXEL_FORMAT_YCrCb_420_SP;
@@ -2601,11 +2628,14 @@ bool HdmiDeviceSession::FrameWorkerThread::threadLoop() {
         return true;
     }
 
+    Mutex::Autolock _l(parent->mLock);
+
     nsecs_t shutterTs = 0;
     std::shared_ptr<V4L2Frame> frameIn = parent->dequeueV4l2FrameLocked(&shutterTs);
     if (frameIn == nullptr) {
         ALOGE("%s: V4L2 deque frame failed!", __FUNCTION__);
-        return true;
+        parent->notifyError(req->frameNumber, /*stream*/ -1, ErrorCode::ERROR_DEVICE);
+        return false;
     }
     clock_gettime(CLOCK_MONOTONIC_COARSE, &req->reqTime );
     debugShowFPS(req->cameraId);
@@ -2703,8 +2733,8 @@ int rga_scale_crop(
 
     memset(&src, 0, sizeof(rga_info_t));
     int src_fd,dst_fd;
-    ret = rkRga.RkRgaGetBufferFd(src_buf->handle, &src_fd);
-    if (ret){
+    src_fd = RgaCropScale::GetHandleFd(src_buf->handle);
+    if (src_fd <= 0){
         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(src_buf->handle));
         return ret;
     }
@@ -2714,8 +2744,8 @@ int rga_scale_crop(
     src.mmuFlag = ((2 & 0x3) << 4) | 1 | (1 << 8) | (1 << 10);
     memset(&dst, 0, sizeof(rga_info_t));
 
-    ret = rkRga.RkRgaGetBufferFd(dst_buf->handle, &dst_fd);
-    if (ret){
+    dst_fd = RgaCropScale::GetHandleFd(dst_buf->handle);
+    if (dst_fd <= 0){
         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(src_buf->handle));
         return ret;
     }
@@ -2881,7 +2911,9 @@ bool HdmiDeviceSession::FormatConvertThread::threadLoop() {
     rgaout.width_stride = req->frameIn->mWidth;
     rgaout.height_stride = req->frameIn->mHeight;
     if (req->frameIn->mFourcc == V4L2_PIX_FMT_NV24) {
+        dma_sync_device_to_cpu(req->mShareFd);
         NV24ToNV12((unsigned char*)req->inData,(unsigned char*)req->mVirAddr,req->frameIn->mWidth,req->frameIn->mHeight);
+        dma_sync_cpu_to_device(req->mShareFd);
     }else if (takePicture){
         if (req->frameIn->mFourcc == V4L2_PIX_FMT_NV12) {
             rgain.fmt = HAL_PIXEL_FORMAT_YCrCb_NV12;
@@ -3995,13 +4027,24 @@ bool HdmiDeviceSession::OutputThread::threadLoop() {
             }break;
 
             case PixelFormat::YV12: {
-                IMapper::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+                android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
                                       static_cast<int32_t>(halBuf.height)};
-                YCbCrLayout outLayout = sHandleImporter.lockYCbCr(
-                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
-                ALOGV("%s: outLayout y %p cb %p cr %p y_str %d c_str %d c_step %d", __FUNCTION__,
-                      outLayout.y, outLayout.cb, outLayout.cr, outLayout.yStride, outLayout.cStride,
-                      outLayout.chromaStep);
+                android_ycbcr result =
+                        sHandleImporter.lockYCbCr(*(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
+                ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                      result.y, result.cb, result.cr, result.ystride, result.cstride,
+                      result.chroma_step);
+                if (result.ystride > UINT32_MAX || result.cstride > UINT32_MAX ||
+                    result.chroma_step > UINT32_MAX) {
+                    return onDeviceError("%s: lockYCbCr failed. Unexpected values!", __FUNCTION__);
+                }
+                YCbCrLayout outLayout = {.y = result.y,
+                                         .cb = result.cb,
+                                         .cr = result.cr,
+                                         .yStride = static_cast<uint32_t>(result.ystride),
+                                         .cStride = static_cast<uint32_t>(result.cstride),
+                                         .chromaStep = static_cast<uint32_t>(result.chroma_step)};
+
 
                 // Convert to output buffer size/format
                 uint32_t outputFourcc = getFourCcFromLayout(outLayout);
@@ -4057,6 +4100,21 @@ bool HdmiDeviceSession::OutputThread::threadLoop() {
 }
 
 // End HdmiDeviceSession::OutputThread functions
+
+#ifdef CAMERA_V3_SUPPORT
+// V3 method implementations
+ScopedAStatus HdmiDeviceSession::configureStreamsV2(
+        const StreamConfiguration& in_requestedConfiguration,
+        ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return) {
+    // For HDMI camera, delegate to the existing configureStreams implementation
+    std::vector<HalStream> halStreams;
+    ScopedAStatus status = configureStreams(in_requestedConfiguration, &halStreams);
+    if (status.isOk()) {
+        _aidl_return->halStreams = std::move(halStreams);
+    }
+    return status;
+}
+#endif // CAMERA_V3_SUPPORT
 
 }  // namespace implementation
 }  // namespace device

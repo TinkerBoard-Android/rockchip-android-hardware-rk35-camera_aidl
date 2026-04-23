@@ -19,7 +19,7 @@
 #define LOG_NIDEBUG 0 //ALOGI
 #define LOG_NDDEBUG 0 //ALOGD
 
-//#undef NDEBUG ALL
+// #undef NDEBUG ALL
 
 #include <log/log.h>
 
@@ -73,6 +73,7 @@
 #include "iep2_api.h"
 
 #include <sys/stat.h>
+using camera2::RgaCropScale;
 
 #define ALIGN(b,w) (((b)+((w)-1))/(w)*(w))
 
@@ -104,7 +105,7 @@ namespace {
 // Size of request/result metadata fast message queue. Change to 0 to always use hwbinder buffer.
 static constexpr size_t kMetadataMsgQueueSize = 1 << 18 /* 256kB */;
 
-const int kBadFramesAfterStreamOn = 1;  // drop x frames after streamOn to get rid of some initial
+const int kBadFramesAfterStreamOn = 4;  // drop x frames after streamOn to get rid of some initial
                                         // bad frames. TODO: develop a better bad frame detection
                                         // method
 constexpr int MAX_RETRY = 15;  // Allow retry some ioctl failures a few times to account for some
@@ -114,6 +115,7 @@ constexpr int IOCTL_RETRY_SLEEP_US = 33000;  // 33ms * MAX_RETRY = 0.5 seconds
 // Constants for tryLock during dumpstate
 static constexpr int kDumpLockRetries = 50;
 static constexpr int kDumpLockSleep = 60000;
+constexpr int64_t kDefaultSensorExposureTimeNs = 33333333;
 
 bool tryLock(Mutex& mutex) {
     bool locked = false;
@@ -321,13 +323,16 @@ sp<GraphicBuffer> GraphicBuffer_Init(int width, int height,int format) {
 
 ExternalCameraDeviceSession::ExternalCameraDeviceSession(
         const std::shared_ptr<ICameraDeviceCallback>& callback, const ExternalCameraConfig& cfg,
-        const std::vector<SupportedV4L2Format>& sortedFormats, const CroppingType& croppingType,
+        const std::vector<SupportedV4L2Format>& sortedFormats,
+        const std::vector<SupportedV4L2Format>& sortedAddFormats,
+        const CroppingType& croppingType,
         const common::V1_0::helper::CameraMetadata& chars, const std::string& cameraId,
         unique_fd v4l2Fd)
     : mCallback(callback),
       mCfg(cfg),
       mCameraCharacteristics(chars),
       mSupportedFormats(sortedFormats),
+      mSupportedAddFormats(sortedAddFormats),
       mCroppingType(croppingType),
       mCameraId(cameraId),
       mV4l2Fd(std::move(v4l2Fd)),
@@ -339,7 +344,6 @@ ExternalCameraDeviceSession::ExternalCameraDeviceSession(
 void ExternalCameraDeviceSession::createPreviewBuffer(){
     int tempWidth = (mV4l2StreamingFmt.width + 15) & (~15);
     int tempHeight = (mV4l2StreamingFmt.height + 15) & (~15);
-    RockchipRga& rkRga(RockchipRga::get());
     int src_fd;
     int ret;
 
@@ -350,7 +354,7 @@ void ExternalCameraDeviceSession::createPreviewBuffer(){
         sp<GraphicBuffer> buffer = mFormatConvertThread->mMapGraphicBuffer[i];
         buffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN, (void**)&mFormatConvertThread->mVirAddrs[i]);
         buffer->unlock();
-        ret = rkRga.RkRgaGetBufferFd(buffer->handle, &src_fd);
+        src_fd = RgaCropScale::GetHandleFd(buffer->handle);
         mFormatConvertThread->mShareFds[i] = src_fd;
         ALOGD("alloc buffer %d W:H=%dx%d, fd:0x%x.", i, tempWidth, tempHeight, src_fd);
     }
@@ -364,7 +368,7 @@ void ExternalCameraDeviceSession::createPreviewBuffer(){
             sp<GraphicBuffer> buffer = mFormatConvertThread->mMapGraphicBuffer[mCfg.numVideoBuffers+i];
             buffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN, (void**)&mFormatConvertThread->mIepVirAddr[i]);
             buffer->unlock();
-            ret = rkRga.RkRgaGetBufferFd(buffer->handle, &src_fd);
+            src_fd= RgaCropScale::GetHandleFd(buffer->handle);
             mFormatConvertThread->mIepShareFd[i]  = src_fd;
 
             ALOGD("alloc Temp iep buffer %d W:H=%dx%d, fd:0x%x.", i, tempWidth, tempHeight, src_fd);
@@ -554,6 +558,13 @@ ScopedAStatus ExternalCameraDeviceSession::constructDefaultRequestSettings(
     return fromStatus(status);
 }
 
+bool isAspectRatioClose2(float ar1, float ar2) {
+    const float kAspectRatioMatchThres = 0.1f; // This threshold is good enough to distinguish
+                                                // 4:3/16:9/20:9
+                                                // 1.33 / 1.78 / 2
+    return (std::abs(ar1 - ar2) < kAspectRatioMatchThres);
+}
+
 ScopedAStatus ExternalCameraDeviceSession::configureStreams(
         const StreamConfiguration& in_requestedConfiguration,
         std::vector<HalStream>* _aidl_return) {
@@ -562,7 +573,7 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
     Mutex::Autolock _il(mInterfaceLock);
 
     Status status =
-            isStreamCombinationSupported(in_requestedConfiguration, mSupportedFormats, mCfg);
+            isStreamCombinationSupported(in_requestedConfiguration, mSupportedAddFormats, mCfg);
     if (status != Status::OK) {
         return fromStatus(status);
     }
@@ -696,6 +707,8 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
     }
     if (v4l2Fmt.width == 0) {
         // Cannot find exact good aspect ratio candidate, try to find a close one
+        ALOGW("%s: unable to find a resolution matching (%s at least %d, aspect ratio %f), try to find a close one",
+              __FUNCTION__, (mCroppingType == VERTICAL) ? "width" : "height", maxDim, desiredAr);
         int offset = INT_MAX;
         for (const auto& fmt : mSupportedFormats) {
             uint32_t dim = (mCroppingType == VERTICAL) ? fmt.width : fmt.height;
@@ -708,11 +721,25 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
             }
         }
     }
-
     if (v4l2Fmt.width == 0) {
         ALOGE("%s: unable to find a resolution matching (%s at least %d, aspect ratio %f)",
               __FUNCTION__, (mCroppingType == VERTICAL) ? "width" : "height", maxDim, desiredAr);
         return fromStatus(Status::ILLEGAL_ARGUMENT);
+    }
+
+    float aspectRatio = ASPECT_RATIO(v4l2Fmt);
+    if (aspectRatio < desiredAr)
+        mCroppingType = VERTICAL;
+    else
+        mCroppingType = HORIZONTAL;
+    ALOGD("%s: modified mCroppingType(%s)", __FUNCTION__,
+         (mCroppingType == VERTICAL) ? "VERTICAL" : "HORIZONTAL");
+    mOutputThread->setCroppingType(mCroppingType);
+
+    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_H264) {
+        mFormatConvertThread->destroyH264Decoder();
+        mFormatConvertThread->createH264Decoder(v4l2Fmt.width, v4l2Fmt.height);
+        isNeedCheckIFrame = true;
     }
 
     if (configureV4l2StreamLocked(v4l2Fmt) != 0) {
@@ -769,6 +796,9 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
         out[i].overrideDataSpace = in_requestedConfiguration.streams[i].dataSpace;
         out[i].id = in_requestedConfiguration.streams[i].id;
         // TODO: double check should we add those CAMERA flags
+        int64_t exUsage = 0;
+        if (in_requestedConfiguration.streams[i].format == PixelFormat::IMPLEMENTATION_DEFINED)
+            exUsage = RK_GRALLOC_USAGE_RANGE_FULL;
         mStreamMap[in_requestedConfiguration.streams[i].id].usage = out[i].producerUsage =
                 static_cast<BufferUsage>(((int64_t)in_requestedConfiguration.streams[i].usage) |
                                          ((int64_t)BufferUsage::CPU_WRITE_OFTEN) |
@@ -777,7 +807,7 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
                                          ((int64_t)RK_GRALLOC_USAGE_SPECIFY_STRIDE) |
                                          ((int64_t)RK_GRALLOC_USAGE_RGA_ACCESS) |
                                          ((int64_t)GRALLOC_USAGE_PRIVATE_1) |
-                                         ((int64_t)RK_GRALLOC_USAGE_RANGE_FULL) |
+                                         exUsage|
                                          ((int64_t)BufferUsage::CAMERA_OUTPUT));
         out[i].consumerUsage = static_cast<BufferUsage>(0);
         out[i].maxBuffers = static_cast<int32_t>(mV4L2BufferCount);
@@ -818,6 +848,21 @@ ScopedAStatus ExternalCameraDeviceSession::configureStreams(
 
     return fromStatus(Status::OK);
 }
+
+#ifdef CAMERA_V3_SUPPORT
+// V3 method implementations
+ScopedAStatus ExternalCameraDeviceSession::configureStreamsV2(
+        const StreamConfiguration& in_requestedConfiguration,
+        ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return) {
+    // For external camera, delegate to the existing configureStreams implementation
+    std::vector<HalStream> halStreams;
+    ScopedAStatus status = configureStreams(in_requestedConfiguration, &halStreams);
+    if (status.isOk()) {
+        _aidl_return->halStreams = std::move(halStreams);
+    }
+    return status;
+}
+#endif // CAMERA_V3_SUPPORT
 
 ScopedAStatus ExternalCameraDeviceSession::flush() {
     ATRACE_CALL();
@@ -979,6 +1024,8 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
         }
 
         if (requestFpsMax != mV4l2StreamingFps) {
+            ALOGW("%s: requestFpsMax(%f) != mV4l2StreamingFps(%f) reconfig stream! mNumDequeuedV4l2Buffers(%zu), frameNumber(%d)",
+                  __FUNCTION__, requestFpsMax, mV4l2StreamingFps, mNumDequeuedV4l2Buffers, request.frameNumber);
             {
                 std::unique_lock<std::mutex> lk(mV4l2BufferLock);
                 while (mNumDequeuedV4l2Buffers != 0) {
@@ -989,6 +1036,27 @@ Status ExternalCameraDeviceSession::processOneCaptureRequest(const CaptureReques
                         return Status::INTERNAL_ERROR;
                     }
                 }
+            }
+
+            if (mLastFinishedFrame >=0 ) {
+                std::unique_lock<std::mutex> lock(mLastFinishedFrameLock);
+                int waitTimes = 0;
+
+                while (mLastFinishedFrame < (request.frameNumber-1)) {
+                    auto timeout = std::chrono::milliseconds(kReqWaitTimeoutMs);
+                    auto st = mRequestDoneCond.wait_for(lock, timeout);
+                    if (st == std::cv_status::timeout) {
+                        ALOGE("%s: wait for inflight request finish timeout!", __FUNCTION__);
+                        waitTimes++;
+                        if (waitTimes == kReqWaitTimesWarn) {
+                            // BufferRequestThread just wait forever for new buffer request
+                            // But it will print some periodic warning indicating it's waiting
+                            ALOGE("%s: waiting kReqWaitTimesWarn(%d) times", __FUNCTION__, kReqWaitTimesWarn);
+                            break;
+                        }
+                    }
+                }
+                ALOGD("%s: flushing inflight requests", __FUNCTION__);
             }
             configureV4l2StreamLocked(mV4l2StreamingFmt, requestFpsMax);
         }
@@ -1406,18 +1474,20 @@ status_t ExternalCameraDeviceSession::fillCaptureResult(common::V1_0::helper::Ca
 int ExternalCameraDeviceSession::configureV4l2StreamLocked(SupportedV4L2Format& v4l2Fmt,
                                                            double requestFps) {
     ATRACE_CALL();
+
+    ALOGD("%s: V4L configuration format:%c%c%c%c, w %d, h %d",
+         __FUNCTION__,
+         v4l2Fmt.fourcc & 0xFF,
+         (v4l2Fmt.fourcc >> 8) & 0xFF,
+         (v4l2Fmt.fourcc >> 16) & 0xFF,
+         (v4l2Fmt.fourcc >> 24) & 0xFF,
+         v4l2Fmt.width, v4l2Fmt.height);
+
     int ret = v4l2StreamOffLocked();
     if (ret != OK) {
         ALOGE("%s: stop v4l2 streaming failed: ret %d", __FUNCTION__, ret);
         return ret;
     }
-
-    ALOGD("V4L configuration format:%c%c%c%c, w %d, h %d",
-        v4l2Fmt.fourcc & 0xFF,
-        (v4l2Fmt.fourcc >> 8) & 0xFF,
-        (v4l2Fmt.fourcc >> 16) & 0xFF,
-        (v4l2Fmt.fourcc >> 24) & 0xFF,
-        v4l2Fmt.width, v4l2Fmt.height);
 
     // VIDIOC_S_FMT w/h/fmt
     v4l2_format fmt;
@@ -1597,7 +1667,12 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(SupportedV4L2Format& 
     }
 
     // Swallow first few frames after streamOn to account for bad frames from some devices
-    for (int i = 0; i < kBadFramesAfterStreamOn; i++) {
+    int skipFrameAfterStreamOn = kBadFramesAfterStreamOn;
+    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_H264) {
+        skipFrameAfterStreamOn = 0;
+        ALOGW("%s: H264 can't skip frame, for need I frame to do decode!", __FUNCTION__);
+    }
+    for (int i = 0; i < skipFrameAfterStreamOn; i++) {
         v4l2_buffer buffer{};
 
         if (mCapability.device_caps & V4L2_CAP_VIDEO_CAPTURE_MPLANE)
@@ -1635,11 +1710,6 @@ int ExternalCameraDeviceSession::configureV4l2StreamLocked(SupportedV4L2Format& 
             return -errno;
         }
     }
-    if (v4l2Fmt.fourcc == V4L2_PIX_FMT_H264) {
-        mFormatConvertThread->destroyH264Decoder();
-        mFormatConvertThread->createH264Decoder(v4l2Fmt.width, v4l2Fmt.height);
-        isNeedCheckIFrame = true;
-    }
 
     ALOGI("%s: start V4L2 streaming %dx%d@%ffps", __FUNCTION__, v4l2Fmt.width, v4l2Fmt.height, fps);
     mV4l2StreamingFmt = v4l2Fmt;
@@ -1661,6 +1731,7 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
     int ts;
     fd_set fds;
     struct timeval tv;
+    int retry_num;
 
     FD_ZERO(&fds);
     FD_SET(mV4l2Fd.get(), &fds);
@@ -1681,14 +1752,7 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
         }
     }
 
-    //ALOGV("@%s(%d) select time begin ",__FUNCTION__,__LINE__);
-    ts = select(mV4l2Fd.get() + 1, &fds, NULL, NULL, &tv);
-    //ALOGV("@%s(%d) select time done.",__FUNCTION__,__LINE__);
-    if(ts == 0)
-    {
-        ALOGE("@%s(%d) select time out",__FUNCTION__,__LINE__);
-        return ret;
-    }
+
 
     ATRACE_BEGIN("VIDIOC_DQBUF");
     v4l2_buffer buffer{};
@@ -1703,8 +1767,17 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
         buffer.length = PLANES_NUM;
     }
     buffer.memory = V4L2_MEMORY_MMAP;
+RETRY_DQBUF:
+    //ALOGV("@%s(%d) select time begin ",__FUNCTION__,__LINE__);
+    ts = select(mV4l2Fd.get() + 1, &fds, NULL, NULL, &tv);
+    //ALOGV("@%s(%d) select time done.",__FUNCTION__,__LINE__);
+    if(ts == 0)
+    {
+        ALOGE("@%s(%d) select time out",__FUNCTION__,__LINE__);
+        return ret;
+    }
     if (TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_DQBUF, &buffer)) < 0) {
-        ALOGE("%s: DQBUF fails: %s", __FUNCTION__, strerror(errno));
+        ALOGE("%s: VIDIOC_DQBUF fails: %s", __FUNCTION__, strerror(errno));
         return ret;
     }
     ATRACE_END();
@@ -1715,8 +1788,16 @@ std::unique_ptr<V4L2Frame> ExternalCameraDeviceSession::dequeueV4l2FrameLocked(n
     }
 
     if (buffer.flags & V4L2_BUF_FLAG_ERROR) {
-        ALOGE("%s: v4l2 buf error! buf flag 0x%x", __FUNCTION__, buffer.flags);
-        // TODO: try to dequeue again
+        ALOGE("%s: v4l2 buf error! buf flag 0x%x buffer.index:%d mBufFd:%d", __FUNCTION__, buffer.flags, buffer.index, mBufFd[buffer.index]);
+        if (TEMP_FAILURE_RETRY(ioctl(mV4l2Fd.get(), VIDIOC_QBUF, &buffer)) < 0) {
+            ALOGE("%s: VIDIOC_QBUF index %d fails: %s", __FUNCTION__, buffer.index, strerror(errno));
+            return ret;
+        }
+        if (retry_num < MAX_RETRY)
+        {
+            retry_num++;
+            goto RETRY_DQBUF;
+        }
     }
 
     if (buffer.bytesused > mMaxV4L2BufferSize) {
@@ -1992,6 +2073,7 @@ int ExternalCameraDeviceSession::v4l2StreamOffLocked() {
         ALOGE("%s: STREAMOFF failed: %s", __FUNCTION__, strerror(errno));
         return -errno;
     }
+    ALOGV("@%s: STREAMOFF success!", __FUNCTION__);
 
     for (int i = 0; i < mV4L2BufferCount; i++) {
         ALOGD("close mBufFd[%d]=%d", i, mBufFd[i]);
@@ -2084,9 +2166,13 @@ void ExternalCameraDeviceSession::cleanupBuffersLocked(int id) {
 
 void ExternalCameraDeviceSession::notifyShutter(int32_t frameNumber, nsecs_t shutterTs) {
     NotifyMsg msg;
+
+    /* add readoutTimestamp > timestamp */
+    nsecs_t readoutTimestamp = shutterTs + kDefaultSensorExposureTimeNs;
     msg.set<NotifyMsg::Tag::shutter>(ShutterMsg{
             .frameNumber = frameNumber,
             .timestamp = shutterTs,
+            .readoutTimestamp = readoutTimestamp,
     });
     mCallback->notify({msg});
 }
@@ -2389,6 +2475,15 @@ Status ExternalCameraDeviceSession::processCaptureResult(std::shared_ptr<HalRequ
     {
         std::lock_guard<std::mutex> lk(mInflightFramesLock);
         mInflightFrames.erase(req->frameNumber);
+    }
+
+    ALOGD("@%s  req->frameNumber(%d)", __FUNCTION__, req->frameNumber);
+    // update finished frame records
+    {
+        std::unique_lock<std::mutex> lk(mLastFinishedFrameLock);
+        mLastFinishedFrame = req->frameNumber;
+        lk.unlock();
+        mRequestDoneCond.notify_one();
     }
 
     // Callback into framework
@@ -2746,13 +2841,16 @@ bool ExternalCameraDeviceSession::FrameWorkerThread::threadLoop() {
         // No new request, wait again
         return true;
     }
+    Mutex::Autolock _l(parent->mLock);
 
+    ALOGV("FrameWorkerThread:%s req->framenumber(%d)", __FUNCTION__, req->frameNumber);
 REDEQUE:
     nsecs_t shutterTs = 0;
     std::shared_ptr<V4L2Frame> frameIn = parent->dequeueV4l2FrameLocked(&shutterTs);
     if (frameIn == nullptr) {
         ALOGE("%s: V4L2 deque frame failed!", __FUNCTION__);
-        return true;
+        parent->notifyError(req->frameNumber, /*stream*/ -1, ErrorCode::ERROR_DEVICE);
+        return false;
     }
     clock_gettime(CLOCK_MONOTONIC_COARSE, &req->reqTime );
 
@@ -2768,10 +2866,10 @@ REDEQUE:
         if (frameIn->getData(&inData, &inDataSize) != 0) {
             ALOGE("%s(%d)getData failed!\n", __FUNCTION__, __LINE__);
         }
-#ifdef DUMP_YUV
+#ifdef DUMP_H264
         {
-            //int frameCount = req->frameNumber;
-            //if(frameCount > 5 && frameCount<10){
+            int frameCount = req->frameNumber;
+            if(frameCount > 0 && frameCount < 100){
                 FILE* fp =NULL;
                 char filename[128];
                 filename[0] = 0x00;
@@ -2785,7 +2883,7 @@ REDEQUE:
                 } else {
                     ALOGE("Create %s failed(%d, %s)",filename,fp, strerror(errno));
                 }
-            //}
+            }
         }
 #endif
         isIFrame = checkH264FrameType(inData, inDataSize, &inputOffset);
@@ -2802,17 +2900,16 @@ REDEQUE:
             parent->isNeedCheckIFrame = false;
             ALOGI("don't need I frame");
         }
-        RockchipRga& rkRga(RockchipRga::get());
         sp<GraphicBuffer> buffer =mFormatConvertThread-> mMapGraphicBuffer[frameIn->mBufferIndex];
         buffer->lock(GRALLOC_USAGE_SW_WRITE_OFTEN | GRALLOC_USAGE_SW_READ_OFTEN, (void**)&req->mVirAddr);
         buffer->unlock();
         int src_fd;
-        int ret = rkRga.RkRgaGetBufferFd(buffer->handle, &src_fd);
-        if (ret){
+        src_fd = RgaCropScale::GetHandleFd(buffer->handle);
+        if (src_fd <= 0){
             ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(buffer->handle));
         }
         req->mShareFd = src_fd;
-        ret = mFormatConvertThread->h264Decoder(req->frameNumber, inData, inDataSize);
+        int ret = mFormatConvertThread->h264Decoder(req->frameNumber, inData, inDataSize);
         if (ret == VPU_EAGAIN) {
             parent->enqueueV4l2Frame(frameIn);
             goto REDEQUE;
@@ -2914,6 +3011,11 @@ void ExternalCameraDeviceSession::FormatConvertThread::createH264Decoder(int wid
     if (ret) {
         ALOGE("%p mpp_init failed\n", mMppCtx);
     }
+
+    uint32_t fastOut = 1;
+    mMppApi->control(mMppCtx, MPP_DEC_SET_IMMEDIATE_OUT, &fastOut);
+    ALOGD("enable lowLatency, enable mpp fast-out mode");
+
     mpp_dec_cfg_init(&mMppDecCfg);
     /* get default config from decoder context */
     ret = mMppApi->control(mMppCtx, MPP_DEC_GET_CFG, mMppDecCfg);
@@ -3070,8 +3172,8 @@ int rga_scale_crop(
 
     memset(&src, 0, sizeof(rga_info_t));
     int src_fd,dst_fd;
-    ret = rkRga.RkRgaGetBufferFd(src_buf->handle, &src_fd);
-    if (ret){
+    src_fd = RgaCropScale::GetHandleFd(src_buf->handle);
+    if (src_fd <= 0){
         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(src_buf->handle));
         return ret;
     }
@@ -3081,8 +3183,8 @@ int rga_scale_crop(
     src.mmuFlag = ((2 & 0x3) << 4) | 1 | (1 << 8) | (1 << 10);
     memset(&dst, 0, sizeof(rga_info_t));
 
-    ret = rkRga.RkRgaGetBufferFd(dst_buf->handle, &dst_fd);
-    if (ret){
+    dst_fd = RgaCropScale::GetHandleFd(dst_buf->handle);
+    if (dst_fd <= 0){
         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(src_buf->handle));
         return ret;
     }
@@ -3298,16 +3400,18 @@ bool ExternalCameraDeviceSession::FormatConvertThread::threadLoop() {
             ALOGE("C2_NOT_FOUND");
         }
         if (req->MppFrame) {
+            RK_U32 width = mpp_frame_get_width(req->MppFrame);
+            RK_U32 height = mpp_frame_get_height(req->MppFrame);
+            RK_U32 hstride = mpp_frame_get_hor_stride(req->MppFrame);
+            RK_U32 vstride = mpp_frame_get_ver_stride(req->MppFrame);
+            RK_U32 buf_size = mpp_frame_get_buf_size(req->MppFrame);
+            MppFrameFormat format = mpp_frame_get_fmt(req->MppFrame);
+
             if (mpp_frame_get_info_change(req->MppFrame)) {
-                RK_U32 width = mpp_frame_get_width(req->MppFrame);
-                RK_U32 height = mpp_frame_get_height(req->MppFrame);
-                RK_U32 hor_stride = mpp_frame_get_hor_stride(req->MppFrame);
-                RK_U32 ver_stride = mpp_frame_get_ver_stride(req->MppFrame);
-                RK_U32 buf_size = mpp_frame_get_buf_size(req->MppFrame);
 
                 ALOGD("%p decode_get_frame get info changed found\n", mMppCtx);
                 ALOGD("%p decoder require buffer w:h [%d:%d] stride [%d:%d] buf_size %d",
-                            mMppCtx, width, height, hor_stride, ver_stride, buf_size);
+                            mMppCtx, width, height, hstride, vstride, buf_size);
 
                 if (NULL == mMppBufferGroup) {
                     /* If buffer group is not set create one and limit it */
@@ -3342,25 +3446,70 @@ bool ExternalCameraDeviceSession::FormatConvertThread::threadLoop() {
                 if (ret) {
                     ALOGE("%p info change ready failed ret %d\n", mMppCtx, ret);
                 }
-
-
+                uint8_t* vir_addr = reinterpret_cast<uint8_t*>(req->mVirAddr);
+                memset(vir_addr, 0, width*height);
+                memset((vir_addr) + width*height, 128, (width*height) >> 1);
             }else{
-                uint32_t width  = mpp_frame_get_width(req->MppFrame);
-                uint32_t height = mpp_frame_get_height(req->MppFrame);
-                uint32_t hstride = mpp_frame_get_hor_stride(req->MppFrame);
-                uint32_t vstride = mpp_frame_get_ver_stride(req->MppFrame);
-                MppFrameFormat format = mpp_frame_get_fmt(req->MppFrame);
-
                 uint32_t err = mpp_frame_get_errinfo(req->MppFrame);
                 uint32_t eos = mpp_frame_get_eos(req->MppFrame);
                 MppBuffer mppBuffer = mpp_frame_get_buffer(req->MppFrame);
                 int pts = mpp_frame_get_pts(req->MppFrame);
+                mpp_buffer_inc_ref(mppBuffer);
 
                 LOGD("get one frame [%d:%d] stride [%d:%d] pts %lld err %d eos %d",
                         width, height, hstride, vstride, pts, err, eos);
 
-                req->mShareFd = mpp_buffer_get_fd(mppBuffer);
-                req->mVirAddr = (unsigned long)mpp_buffer_get_ptr(mppBuffer);
+                camera2::RgaCropScale::Params rgaIn, rgaOut;
+
+                rgaIn.fd = (unsigned long)mpp_buffer_get_fd(mppBuffer);;
+                rgaIn.fmt = HAL_PIXEL_FORMAT_YCrCb_NV12;
+                rgaIn.vir_addr = reinterpret_cast<char*>(mpp_buffer_get_ptr(mppBuffer));
+                rgaIn.mirror = false;
+                rgaIn.width = width;
+                rgaIn.height = height;
+                rgaIn.offset_x = 0;
+                rgaIn.offset_y = 0;
+                rgaIn.width_stride = hstride;
+                rgaIn.height_stride = vstride;
+
+                rgaOut.fd = req->mShareFd;
+                rgaOut.fmt = HAL_PIXEL_FORMAT_YCrCb_NV12;
+                rgaOut.vir_addr = reinterpret_cast<char*>(req->mVirAddr);
+                rgaOut.mirror = false;
+                rgaOut.width = width;
+                rgaOut.height = height;
+                rgaOut.offset_x = 0;
+                rgaOut.offset_y = 0;
+                rgaOut.width_stride = width;
+                rgaOut.height_stride = height;
+                if (camera2::RgaCropScale::CropScaleNV12Or21(&rgaIn, &rgaOut)) {
+                    ALOGE("%s: h264 decode out data by RGA failed\n", __FUNCTION__);
+                }
+
+                //req->mShareFd = mpp_buffer_get_fd(mppBuffer);
+                //req->mVirAddr = (unsigned long)mpp_buffer_get_ptr(mppBuffer);
+                mpp_buffer_put(mppBuffer);
+
+#ifdef DUMP_H264
+                {
+                    int frameCount = req->frameNumber;
+                    if(frameCount > 0 && frameCount<10) {
+                        FILE* fp =NULL;
+                        char filename[128];
+                        filename[0] = 0x00;
+                        sprintf(filename, "/data/camera/camera_dump_h264dec_out_%dx%d_%d.yuv",
+                                hstride, vstride, frameCount);
+                        fp = fopen(filename, "wb+");
+                        if (fp != NULL) {
+                            fwrite((char*)rgaIn.vir_addr,1,width*height*1.5,fp);
+                            fclose(fp);
+                            ALOGI("Write success YUV data to %s",filename);
+                        } else {
+                            ALOGE("Create %s failed(%d, %s)",filename,fp, strerror(errno));
+                        }
+                    }
+                }
+#endif
             }
             mpp_frame_deinit(&req->MppFrame);
         }
@@ -3725,6 +3874,11 @@ void ExternalCameraDeviceSession::OutputThread::signalRequestDone() {
     mProcessingFrameNumber = 0;
     lk.unlock();
     mRequestDoneCond.notify_one();
+}
+
+void ExternalCameraDeviceSession::OutputThread::setCroppingType(
+        CroppingType newCroppingType) {
+    mCroppingType = newCroppingType;
 }
 
 int ExternalCameraDeviceSession::OutputThread::cropAndScaleLocked(
@@ -4475,7 +4629,7 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
         return onDeviceError("%s: failed to process buffer request error!", __FUNCTION__);
     }
     LOG_FRAME_PRETTY(req->cameraId, req->frameNumber,&req->reqTime);
-    // ALOGV("%s processing new request", __FUNCTION__);
+    //ALOGV("%s processing new request req->mShareFd:%d", __FUNCTION__, req->mShareFd);
     const int kSyncWaitTimeoutMs = 500;
     for (auto& halBuf : req->buffers) {
         if (*(halBuf.bufPtr) == nullptr) {
@@ -4528,14 +4682,24 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                         static_cast<uint8_t*>(mYu12FrameLayout.cr), mYu12FrameLayout.cStride,
                         mYu12Frame->mWidth, mYu12Frame->mHeight);
                     ATRACE_END();
-                    IMapper::Rect outRect {0, 0,
-                            static_cast<int32_t>(halBuf.width),
-                            static_cast<int32_t>(halBuf.height)};
-                    YCbCrLayout outLayout = sHandleImporter.lockYCbCr(
-                            *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
-                    ALOGV("%s: outLayout y %p cb %p cr %p y_str %d c_str %d c_step %d",
-                            __FUNCTION__, outLayout.y, outLayout.cb, outLayout.cr,
-                            outLayout.yStride, outLayout.cStride, outLayout.chromaStep);
+                    android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+                                        static_cast<int32_t>(halBuf.height)};
+                    android_ycbcr result =
+                            sHandleImporter.lockYCbCr(*(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
+                    ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                        result.y, result.cb, result.cr, result.ystride, result.cstride,
+                        result.chroma_step);
+                    if (result.ystride > UINT32_MAX || result.cstride > UINT32_MAX ||
+                        result.chroma_step > UINT32_MAX) {
+                        return onDeviceError("%s: lockYCbCr failed. Unexpected values!", __FUNCTION__);
+                    }
+                    YCbCrLayout outLayout = {.y = result.y,
+                                            .cb = result.cb,
+                                            .cr = result.cr,
+                                            .yStride = static_cast<uint32_t>(result.ystride),
+                                            .cStride = static_cast<uint32_t>(result.cstride),
+                                            .chromaStep = static_cast<uint32_t>(result.chroma_step)};
+
 
                     // Convert to output buffer size/format
                     uint32_t outputFourcc = getFourCcFromLayout(outLayout);
@@ -4582,10 +4746,8 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
 
                     const native_handle_t* tmp_hand = (const native_handle_t*)(*(halBuf.bufPtr));
 
-
-                    RockchipRga& rkRga(RockchipRga::get());
-                    ret = rkRga.RkRgaGetBufferFd(tmp_hand, &handle_fd);
-                    if (ret){
+                    handle_fd = RgaCropScale::GetHandleFd(tmp_hand);
+                    if (handle_fd <= 0) {
                         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(tmp_hand));
                         return true;
                     }
@@ -4602,8 +4764,7 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
 
                     int handle_fd = -1, ret;
                     const native_handle_t* tmp_hand = (const native_handle_t*)(*(halBuf.bufPtr));
-                    RockchipRga& rkRga(RockchipRga::get());
-                    ret = rkRga.RkRgaGetBufferFd(tmp_hand, &handle_fd);
+                    handle_fd = RgaCropScale::GetHandleFd(tmp_hand);
 
                     if (handle_fd == -1) {
                         ALOGE("convert tmp_hand to dst_fd error");
@@ -4666,9 +4827,9 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                     }
                     const native_handle_t* tmp_hand = (const native_handle_t*)(*(halBuf.bufPtr));
                     int handle_fd;
-                    RockchipRga& rkRga(RockchipRga::get());
-                    int ret = rkRga.RkRgaGetBufferFd(tmp_hand, &handle_fd);
-                    if (ret){
+                    int ret = -1;
+                    handle_fd = RgaCropScale::GetHandleFd(tmp_hand);
+                    if (handle_fd <= 0) {
                         ALOGE("%s: get buffer fd fail: %s, buffer_handle_t=%p",__FUNCTION__, strerror(errno), (void*)(tmp_hand));
                         return true;
                     }
@@ -4700,14 +4861,24 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
                     LOGV("%s: digital zoom by RGA start!\n", __FUNCTION__);
                     if (camera2::RgaCropScale::CropScaleNV12Or21(&rgain, &rgaout)) {
                         ALOGW("%s: digital zoom by RGA failed, use software scale!\n", __FUNCTION__);
-                        IMapper::Rect outRect {0, 0,
-                                static_cast<int32_t>(halBuf.width),
-                                static_cast<int32_t>(halBuf.height)};
-                        YCbCrLayout outLayout = sHandleImporter.lockYCbCr(
-                                *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
-                        ALOGV("%s: outLayout y %p cb %p cr %p y_str %d c_str %d c_step %d",
-                                __FUNCTION__, outLayout.y, outLayout.cb, outLayout.cr,
-                                outLayout.yStride, outLayout.cStride, outLayout.chromaStep);
+                        android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+                                            static_cast<int32_t>(halBuf.height)};
+                        android_ycbcr result =
+                                sHandleImporter.lockYCbCr(*(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
+                        ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                            result.y, result.cb, result.cr, result.ystride, result.cstride,
+                            result.chroma_step);
+                        if (result.ystride > UINT32_MAX || result.cstride > UINT32_MAX ||
+                            result.chroma_step > UINT32_MAX) {
+                            return onDeviceError("%s: lockYCbCr failed. Unexpected values!", __FUNCTION__);
+                        }
+                        YCbCrLayout outLayout = {.y = result.y,
+                                                .cb = result.cb,
+                                                .cr = result.cr,
+                                                .yStride = static_cast<uint32_t>(result.ystride),
+                                                .cStride = static_cast<uint32_t>(result.cstride),
+                                                .chromaStep = static_cast<uint32_t>(result.chroma_step)};
+
 
                         // Convert to output buffer size/format
                         uint32_t outputFourcc = getFourCcFromLayout(outLayout);
@@ -4751,13 +4922,24 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
             }break;
 
             case PixelFormat::YV12: {
-                IMapper::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
+                android::Rect outRect{0, 0, static_cast<int32_t>(halBuf.width),
                                       static_cast<int32_t>(halBuf.height)};
-                YCbCrLayout outLayout = sHandleImporter.lockYCbCr(
-                        *(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
-                ALOGV("%s: outLayout y %p cb %p cr %p y_str %d c_str %d c_step %d", __FUNCTION__,
-                      outLayout.y, outLayout.cb, outLayout.cr, outLayout.yStride, outLayout.cStride,
-                      outLayout.chromaStep);
+                android_ycbcr result =
+                        sHandleImporter.lockYCbCr(*(halBuf.bufPtr), static_cast<uint64_t>(halBuf.usage), outRect);
+                ALOGV("%s: outLayout y %p cb %p cr %p y_str %zu c_str %zu c_step %zu", __FUNCTION__,
+                      result.y, result.cb, result.cr, result.ystride, result.cstride,
+                      result.chroma_step);
+                if (result.ystride > UINT32_MAX || result.cstride > UINT32_MAX ||
+                    result.chroma_step > UINT32_MAX) {
+                    return onDeviceError("%s: lockYCbCr failed. Unexpected values!", __FUNCTION__);
+                }
+                YCbCrLayout outLayout = {.y = result.y,
+                                         .cb = result.cb,
+                                         .cr = result.cr,
+                                         .yStride = static_cast<uint32_t>(result.ystride),
+                                         .cStride = static_cast<uint32_t>(result.cstride),
+                                         .chromaStep = static_cast<uint32_t>(result.chroma_step)};
+
 
                 // Convert to output buffer size/format
                 uint32_t outputFourcc = getFourCcFromLayout(outLayout);
@@ -4795,8 +4977,7 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
 #ifdef OSD_ENABLE
         const native_handle_t* tmp_hand = (const native_handle_t*)(*(halBuf.bufPtr));
         int handle_fd = -1;
-        RockchipRga& rkRga(RockchipRga::get());
-        rkRga.RkRgaGetBufferFd(tmp_hand, &handle_fd);
+        handle_fd = RgaCropScale::GetHandleFd(tmp_hand);
         if (handle_fd!= -1)
         {
             android::hardware::camera::device::V3_4::implementation::processOSD(halBuf.width,halBuf.height,handle_fd,cameraId);
@@ -4825,3 +5006,4 @@ bool ExternalCameraDeviceSession::OutputThread::threadLoop() {
 }  // namespace camera
 }  // namespace hardware
 }  // namespace android
+

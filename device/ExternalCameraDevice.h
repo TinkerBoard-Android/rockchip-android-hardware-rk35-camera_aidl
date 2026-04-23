@@ -43,7 +43,7 @@ class ExternalCameraDevice : public BnCameraDevice {
     // be multiple CameraDevice trying to access the same physical camera.  Also, provider will have
     // to keep track of all CameraDevice objects in order to notify CameraDevice when the underlying
     // camera is detached.
-    ExternalCameraDevice(const std::string& devicePath, const ExternalCameraConfig& config);
+    ExternalCameraDevice(const std::string& devicePath, const ExternalCameraConfig& config,std::string cameraId = "");
     ~ExternalCameraDevice() override;
 
     ndk::ScopedAStatus getCameraCharacteristics(CameraMetadata* _aidl_return) override;
@@ -61,6 +61,16 @@ class ExternalCameraDevice : public BnCameraDevice {
     ndk::ScopedAStatus turnOnTorchWithStrengthLevel(int32_t in_torchStrength) override;
     ndk::ScopedAStatus getTorchStrengthLevel(int32_t* _aidl_return) override;
 
+#ifdef CAMERA_V3_SUPPORT
+    // V3 methods
+    ndk::ScopedAStatus constructDefaultRequestSettings(
+            RequestTemplate in_type, CameraMetadata* _aidl_return) override;
+    ndk::ScopedAStatus isStreamCombinationWithSettingsSupported(
+            const StreamConfiguration& in_streams, bool* _aidl_return) override;
+    ndk::ScopedAStatus getSessionCharacteristics(
+            const StreamConfiguration& in_sessionConfig, CameraMetadata* _aidl_return) override;
+#endif // CAMERA_V3_SUPPORT
+
     binder_status_t dump(int fd, const char** args, uint32_t numArgs) override;
 
     // Caller must use this method to check if CameraDevice ctor failed
@@ -73,7 +83,9 @@ class ExternalCameraDevice : public BnCameraDevice {
   private:
     virtual std::shared_ptr<ExternalCameraDeviceSession> createSession(
             const std::shared_ptr<ICameraDeviceCallback>&, const ExternalCameraConfig& cfg,
-            const std::vector<SupportedV4L2Format>& sortedFormats, const CroppingType& croppingType,
+            const std::vector<SupportedV4L2Format>& sortedFormats,
+            const std::vector<SupportedV4L2Format>& sortedAddFormats,
+            const CroppingType& croppingType,
             const common::V1_0::helper::CameraMetadata& chars, const std::string& cameraId,
             unique_fd v4l2Fd);
 
@@ -130,7 +142,10 @@ class ExternalCameraDevice : public BnCameraDevice {
     std::string mCameraId;
     std::string mDevicePath;
     const ExternalCameraConfig& mCfg;
+    // actual supported formats
     std::vector<SupportedV4L2Format> mSupportedFormats;
+    // supported + artificial added formats
+    std::vector<SupportedV4L2Format> mSupportedAddFormats;
     CroppingType mCroppingType;
 
     std::weak_ptr<ExternalCameraDeviceSession> mSession =
@@ -181,6 +196,7 @@ class ExternalCameraDevice : public BnCameraDevice {
             ANDROID_STATISTICS_INFO_AVAILABLE_LENS_SHADING_MAP_MODES,
             ANDROID_STATISTICS_INFO_MAX_FACE_COUNT,
             ANDROID_SYNC_MAX_LATENCY};
+        std::unordered_map<RequestTemplate, CameraMetadata> mDefaultRequests;
 };
 
 }  // namespace implementation

@@ -40,6 +40,10 @@
 #include <hardware/gralloc1.h>
 #define RK_GRALLOC_USAGE_RANGE_FULL GRALLOC1_CONSUMER_USAGE_PRIVATE_17
 #define RK_GRALLOC_USAGE_YUV_COLOR_SPACE_BT601 GRALLOC1_CONSUMER_USAGE_PRIVATE_18
+#define GRALLOC_USAGE_PRIVATE_11               (1ULL << 56)
+/* Gralloc 4.0 中, 表征 "调用 alloc() 的 client 要求分配的 buffer 的所有物理 page 的地址都在 4G 以内".
+*/
+#define RK_GRALLOC_USAGE_RGA_ACCESS     GRALLOC_USAGE_PRIVATE_11
 
 namespace android {
 namespace hardware {
@@ -55,6 +59,9 @@ using aidl::android::hardware::camera::device::CameraMetadata;
 using aidl::android::hardware::camera::device::CameraOfflineSessionInfo;
 using aidl::android::hardware::camera::device::CaptureRequest;
 using aidl::android::hardware::camera::device::CaptureResult;
+#ifdef CAMERA_V3_SUPPORT
+using aidl::android::hardware::camera::device::ConfigureStreamsRet;
+#endif // CAMERA_V3_SUPPORT
 using aidl::android::hardware::camera::device::HalStream;
 using aidl::android::hardware::camera::device::ICameraDeviceCallback;
 using aidl::android::hardware::camera::device::ICameraOfflineSession;
@@ -70,7 +77,8 @@ using aidl::android::hardware::graphics::common::PixelFormat;
 
 using ndk::ScopedAStatus;
 
-using ::android::hardware::camera::common::V1_0::helper::HandleImporter;
+using ::android::hardware::camera::external::common::helper::HandleImporter;
+
 
 using ::android::hardware::kSynchronizedReadWrite;
 using ::android::hardware::MessageQueue;
@@ -107,8 +115,13 @@ struct CameraDeviceSession : public BnCameraDeviceSession,protected camera3_call
     ~CameraDeviceSession() override;
 
     ScopedAStatus close() override;
+    bool isClosed();
     ScopedAStatus configureStreams(const StreamConfiguration& cfg,
                                    std::vector<HalStream>* halStreamsOut) override;
+#ifdef CAMERA_V3_SUPPORT
+    ScopedAStatus configureStreamsV2(const StreamConfiguration& cfg,
+                                     ConfigureStreamsRet* _aidl_return) override;
+#endif // CAMERA_V3_SUPPORT
     ScopedAStatus constructDefaultRequestSettings(RequestTemplate tpl,
                                                   CameraMetadata* metadata) override;
     ScopedAStatus flush() override;
@@ -223,8 +236,9 @@ private:
 
     std::thread mCaptureThread;
     std::thread mDelayedCaptureThread;
-
     std::atomic<bool> mFlushing = false;
+
+    mutable Mutex mStateLock;
 
     std::atomic<bool> mClosed = false;
 
@@ -261,7 +275,7 @@ private:
 
     bool mInitFail;
     bool mFirstRequest = false;
-
+    bool mDisconnected = false;
     std::vector<int> mVideoStreamIds;
 
     static HandleImporter sHandleImporter;
@@ -270,6 +284,8 @@ private:
     bool initialize();
 
     static bool shouldFreeBufEarly();
+
+    Status initStatus() const;
 
     // Validate and import request's input buffer and acquire fence
     virtual Status importRequest(

@@ -208,6 +208,8 @@ void convertFromAidl(const Stream &src, Camera3Stream* dst) {
     dst->height = src.height;
     dst->format = (int) src.format;
     dst->data_space = (android_dataspace_t) src.dataSpace;
+    ALOGD("%s %d format:%d (%dx%d)",__FUNCTION__, src.id , src.format,src.width, src.height);
+
     dst->rotation = (int) src.rotation;
     dst->usage = (uint32_t) src.usage;
     // Fields to be filled by HAL (max_buffers, priv) are initialized to 0
@@ -268,6 +270,7 @@ CameraDeviceSession::CameraDeviceSession(
 }
 
 bool CameraDeviceSession::initialize(){
+    Mutex::Autolock _l(mStateLock);
         /** Initialize device with callback functions */
     ATRACE_BEGIN("camera3->initialize");
     status_t res = mDevice->ops->initialize(mDevice, this);
@@ -334,7 +337,10 @@ bool CameraDeviceSession::shouldFreeBufEarly() {
     return property_get_bool("ro.vendor.camera.free_buf_early", 0) == 1;
 }
 CameraDeviceSession::~CameraDeviceSession() {
-    closeImpl();
+    if (!isClosed()) {
+        ALOGE("CameraDeviceSession deleted before close!");
+        closeImpl();
+    }
 
     // mCaptureRequests.cancel();
     mDelayedCaptureResults.cancel();
@@ -342,17 +348,77 @@ CameraDeviceSession::~CameraDeviceSession() {
     mDelayedCaptureThread.join();
 }
 
+bool CameraDeviceSession::isClosed() {
+    Mutex::Autolock _l(mStateLock);
+    return mClosed;
+}
+
+
+Status CameraDeviceSession::initStatus() const {
+    Mutex::Autolock _l(mStateLock);
+    Status status = Status::OK;
+    if (mInitFail) {
+        status = Status::INTERNAL_ERROR;
+    } else if (mDisconnected) {
+        status = Status::CAMERA_DISCONNECTED;
+    } else if (mClosed) {
+        status = Status::INTERNAL_ERROR;
+    }
+    return status;
+}
+
+
 ScopedAStatus CameraDeviceSession::close() {
     closeImpl();
     return ScopedAStatus::ok();
 }
 
+/**
+ * Configures camera streams based on the provided stream configuration.
+ *
+ * This method sets up camera streams according to the specified configuration,
+ * manages stream mapping, validates stream parameters, and configures the hardware
+ * camera device. It handles stream creation, updates, and cleanup of deleted streams.
+ *
+ * @param cfg Stream configuration containing stream parameters and operation mode
+ * @param halStreamsOut Output vector to store the configured HAL streams
+ *
+ * @return ScopedAStatus Returns OK on success, appropriate error status otherwise
+ *         Possible errors:
+ *         - Status::INTERNAL_ERROR if stream configuration fails
+ *         - Status::ILLEGAL_ARGUMENT if invalid stream parameters are provided
+ */
 ScopedAStatus CameraDeviceSession::configureStreams(
         const StreamConfiguration& cfg,
         std::vector<HalStream>* halStreamsOut) {
+    Status initstatus = initStatus();
+    if (initstatus != Status::OK) {
+        ALOGE("%s: camera init failed or disconnected", __FUNCTION__);
+        return toScopedAStatus(initstatus);
+    }
+
+    Mutex::Autolock _l(mInflightLock);
+    if (!mInflightBuffers.empty()) {
+        ALOGW("%s: trying to configureStreams while there are still %zu inflight buffers!",
+                __FUNCTION__, mInflightBuffers.size());
+        //return toScopedAStatus(Status::INTERNAL_ERROR);
+    }
 
     camera3_stream_configuration_t stream_list{};
     std::vector<camera3_stream_t*> streams;
+    if (!preProcessConfigurationLocked(cfg, &stream_list, &streams)) {
+        return toScopedAStatus(Status::INTERNAL_ERROR);
+    }
+
+    ALOGD("%s:%s:%d cfg={ "
+          ".streams.size=%zu, .operationMode=%u, .cfg.sessionParams.size()=%zu, "
+          " .streamConfigCounter=%d, .multiResolutionInputImage=%s }",
+          kClass, __func__, __LINE__,
+          cfg.streams.size(), static_cast<uint32_t>(cfg.operationMode),
+          cfg.sessionParams.metadata.size(), cfg.streamConfigCounter,
+          (cfg.multiResolutionInputImage ? "true" : "false"));
+
+#if 0
     stream_list.operation_mode = static_cast<uint32_t>(cfg.operationMode);
     stream_list.num_streams = cfg.streams.size();
     streams.resize(stream_list.num_streams);
@@ -422,6 +488,7 @@ ScopedAStatus CameraDeviceSession::configureStreams(
             }
         }
     }
+#endif
 
     for (const auto& s : cfg.streams) {
         const uint32_t dataspaceBits = static_cast<uint32_t>(s.dataSpace);
@@ -502,9 +569,15 @@ ScopedAStatus CameraDeviceSession::configureStreams(
         mStreamBufferCache.clearStreamInfo();
         for (uint32_t i = 0; i < stream_list.num_streams; i++) {
             camera3_stream_t* stream = streams[i];
-            halStreams[i].producerUsage =  static_cast<BufferUsage>(stream->usage |
-                          RK_GRALLOC_USAGE_RANGE_FULL | RK_GRALLOC_USAGE_YUV_COLOR_SPACE_BT601);
-            ALOGD("stream:%d %dx%d priv:%p",i,stream->width,stream->height,stream->priv);
+            if (stream->format == HAL_PIXEL_FORMAT_IMPLEMENTATION_DEFINED)
+                halStreams[i].producerUsage =  static_cast<BufferUsage>(stream->usage |
+                              RK_GRALLOC_USAGE_RANGE_FULL | RK_GRALLOC_USAGE_YUV_COLOR_SPACE_BT601|
+                              RK_GRALLOC_USAGE_RGA_ACCESS);
+            else
+                halStreams[i].producerUsage =  static_cast<BufferUsage>(stream->usage | RK_GRALLOC_USAGE_RGA_ACCESS);
+
+            ALOGD("@%s: Id:%d %dx%d format:0x%x, priv:%p", __FUNCTION__,
+                  cfg.streams[i].id,stream->width,stream->height,stream->format, stream->priv);
         }
 
         *halStreamsOut = std::move(halStreams);
@@ -515,20 +588,27 @@ ScopedAStatus CameraDeviceSession::configureStreams(
     }
 }
 
+
+#ifdef CAMERA_V3_SUPPORT
+::ndk::ScopedAStatus CameraDeviceSession::configureStreamsV2(const ::aidl::android::hardware::camera::device::StreamConfiguration& in_requestedConfiguration, ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return){
+     // For now, delegate to the existing configureStreams implementation
+    std::vector<HalStream> halStreams;
+    ScopedAStatus status = configureStreams(in_requestedConfiguration, &halStreams);
+    if (status.isOk()) {
+        _aidl_return->halStreams = std::move(halStreams);
+    }
+    return status;
+}
+#endif // CAMERA_V3_SUPPORT
+
 ScopedAStatus CameraDeviceSession::constructDefaultRequestSettings(
         const RequestTemplate tpl,
         CameraMetadata* metadata) {
-#if 0
-    auto maybeMetadata = serializeCameraMetadataMap(
-        mParent->constructDefaultRequestSettings(tpl));
-
-    if (maybeMetadata) {
-        *metadata = std::move(maybeMetadata.value());
-        return ScopedAStatus::ok();
-    } else {
-        return toScopedAStatus(Status::INTERNAL_ERROR);
+    Status status = initStatus();
+    if (status != Status::OK) {
+        ALOGE("%s: camera init failed or disconnected", __FUNCTION__);
+        return toScopedAStatus(status);
     }
-#endif
     const camera_metadata_t *rawRequest;
     int type = (int) tpl;
     ATRACE_BEGIN("camera3->construct_default_request_settings");
@@ -539,33 +619,23 @@ ScopedAStatus CameraDeviceSession::constructDefaultRequestSettings(
                 __FUNCTION__, type);
         return toScopedAStatus(Status::ILLEGAL_ARGUMENT);
     } else {
-        mOverridenRequest.clear();
-        mOverridenRequest.append(rawRequest);
-        // Derive some new keys for backward compatibility
-        if (mDerivePostRawSensKey && !mOverridenRequest.exists(
-                ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST)) {
-            int32_t defaultBoost[1] = {100};
-            mOverridenRequest.update(
-                    ANDROID_CONTROL_POST_RAW_SENSITIVITY_BOOST,
-                    defaultBoost, 1);
-        }
-        const camera_metadata_t *metaBuffer =
-                mOverridenRequest.getAndLock();
-        convertToAidl(metaBuffer, metadata);
-        mOverridenRequest.unlock(metaBuffer);
+        convertToAidl(rawRequest, metadata);
     }
     return ScopedAStatus::ok();
 }
 
 ScopedAStatus CameraDeviceSession::flush() {
     ALOGE("%s",__FUNCTION__);
-    flushImpl(std::chrono::steady_clock::now());
-    // Flush is always supported on device 3.1 or later
-    status_t ret = mDevice->ops->flush(mDevice);
-    if (ret != OK) {
-        return toScopedAStatus(Status::INTERNAL_ERROR);
+    Status status = initStatus();
+    if (status == Status::OK) {
+        flushImpl(std::chrono::steady_clock::now());
+        // Flush is always supported on device 3.1 or later
+        status_t ret = mDevice->ops->flush(mDevice);
+        if (ret != OK) {
+            return toScopedAStatus(Status::INTERNAL_ERROR);
+        }
     }
-    return ScopedAStatus::ok();
+    return toScopedAStatus(status);
 }
 
 ScopedAStatus CameraDeviceSession::getCaptureRequestMetadataQueue(
@@ -693,6 +763,11 @@ ScopedAStatus CameraDeviceSession::processCaptureRequest(
         const std::vector<CaptureRequest>& requests,
         const std::vector<BufferCache>& cachesToRemove,
         int32_t* countOut) {
+    Status status = initStatus();
+    if (status != Status::OK) {
+        ALOGE("%s: camera init failed or disconnected", __FUNCTION__);
+        return toScopedAStatus(status);
+    }
     updateBufferCaches(cachesToRemove);
     for (const BufferCache& bc : cachesToRemove) {
         mStreamBufferCache.remove(bc.bufferId);
@@ -740,6 +815,11 @@ bool CameraDeviceSession::isStreamCombinationSupported(const StreamConfiguration
 }
 
 void CameraDeviceSession::closeImpl() {
+    Mutex::Autolock __l(mStateLock);
+    if(mClosed) {
+        ALOGE("%s: already closed!", __FUNCTION__);
+        return;
+    }
     flushImpl(std::chrono::steady_clock::now());
 
         {
@@ -790,6 +870,8 @@ void CameraDeviceSession::closeImpl() {
 	}
     }
     mMapReqInputBuffers.clear();
+    mClosed = true;
+
 }
 
 void CameraDeviceSession::flushImpl(const std::chrono::steady_clock::time_point start) {
@@ -806,7 +888,7 @@ int CameraDeviceSession::waitFlushingDone(const std::chrono::steady_clock::time_
 
     using namespace std::chrono_literals;
     constexpr int kRecommendedDeadlineMs = 100;
-    constexpr int kFatalDeadlineMs = 3000;
+    constexpr int kFatalDeadlineMs = 1000;
     const auto fatalDeadline = start + (1ms * kFatalDeadlineMs);
 
     const auto checkIfNoBuffersInFlight = [this](){ return mNumBuffersInFlight == 0; };
@@ -822,10 +904,26 @@ int CameraDeviceSession::waitFlushingDone(const std::chrono::steady_clock::time_
         }
         return waitedForMs;
     } else {
-        LOG_ALWAYS_FATAL("%s:%s:%d: %zu buffers are still in "
-                         "flight after %dms of waiting, some buffers might have "
-                         "leaked", kClass, __func__, __LINE__, mNumBuffersInFlight,
+        ALOGE("%s:%s:%d: %zu buffers are still in "
+                         "flight after %dms of waiting, clear inflight requests buffers"
+                         , kClass, __func__, __LINE__, mNumBuffersInFlight,
                          kFatalDeadlineMs);
+        Mutex::Autolock _l(mInflightRequestLock);
+        for (auto && inflyightReq  : mInflightRequest)
+        {
+            HwCaptureRequest& req = mInflightRequest[inflyightReq.first];
+            for (size_t i = 0; i < req.buffers.size(); ++i) {
+                int32_t streamId = req.buffers[i]->getStreamId();
+                auto key = std::make_pair(streamId, inflyightReq.first);
+                Mutex::Autolock _lc(mInflightLock);
+                if (mInflightBuffers.count(key)) {
+                    mInflightBuffers.erase(key);
+                     mNumBuffersInFlight -= 1;
+                }
+            }
+        }
+        mInflightRequest.clear();
+        return 0;
     }
 }
 
@@ -1101,16 +1199,8 @@ Status CameraDeviceSession::processOneCaptureRequest(const CaptureRequest& reque
         return FAILURE(Status::INTERNAL_ERROR);
     }
 
-    // mFirstRequest = false;
-    // return Status::OK;
-    if (mCaptureRequests.put(&hwReq)) {
-        mFirstRequest = false;
-        // ALOGD("%s put hwReq.frameNumber:%d hwReq.buffers:%d",__FUNCTION__,hwReq.frameNumber,hwReq.buffers.size());
-        return Status::OK;
-    } else {
-        disposeCaptureRequest(std::move(hwReq));
-        return FAILURE(Status::INTERNAL_ERROR);
-    }
+     mFirstRequest = false;
+     return Status::OK;
 }
 
 void CameraDeviceSession::captureThreadLoop() {
@@ -1457,8 +1547,9 @@ void CameraDeviceSession::processCaptureResult(
             settingsTmp = partialMetadata;
             if (exposureTimeResult.count && exposureTimeResult.data.i64[0] > 0 &&
                 exposureTimeResult.data.i64[0] !=mSensorExposureTimeNs) {
-                mSensorExposureTimeNs = exposureTimeResult.data.i64[0];
+                //mSensorExposureTimeNs = exposureTimeResult.data.i64[0];
                 settingsTmp.update(ANDROID_SENSOR_EXPOSURE_TIME, &mSensorExposureTimeNs, 1);
+                mSensorExposureTimeNs = exposureTimeResult.data.i64[0];
             }
             partialMetadata = const_cast<camera_metadata_t*>(settingsTmp.getAndLock());
             metadata = metadataCompactRaw(partialMetadata);
@@ -1954,8 +2045,9 @@ void CameraDeviceSession::sNotify(
                 if(frameNumber > 1){
                     exposureTime = d->getSensorExposureTime();
                 }
-                readoutTimestamp += exposureTime;
-
+                readoutTimestamp = timestamp + exposureTime;
+                ALOGV("@%s, timestamp: %llu Ns, exposureTime:%llu Ns, readoutTimestamp:%llu Ns",
+                    __FUNCTION__, timestamp, exposureTime, readoutTimestamp);
                 shutter.set<NotifyMsg::Tag::shutter>(
                         ShutterMsg{
                             .frameNumber = frameNumber,
@@ -1964,6 +2056,8 @@ void CameraDeviceSession::sNotify(
                 d->notify(shutter);
             }
             break;
+
+
         default:
             ALOGE("%s: AIDL type converion failed. Unknown msg type 0x%x",
                     __FUNCTION__, msg->type);

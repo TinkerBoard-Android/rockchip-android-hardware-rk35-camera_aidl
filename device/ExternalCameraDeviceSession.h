@@ -75,6 +75,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     ExternalCameraDeviceSession(const std::shared_ptr<ICameraDeviceCallback>&,
                                 const ExternalCameraConfig& cfg,
                                 const std::vector<SupportedV4L2Format>& sortedFormats,
+                                const std::vector<SupportedV4L2Format>& sortedAddFormats,
                                 const CroppingType& croppingType,
                                 const common::V1_0::helper::CameraMetadata& chars,
                                 const std::string& cameraId, unique_fd v4l2Fd);
@@ -88,6 +89,10 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
 
     ScopedAStatus configureStreams(const StreamConfiguration& in_requestedConfiguration,
                                    std::vector<HalStream>* _aidl_return) override;
+#ifdef CAMERA_V3_SUPPORT
+    ScopedAStatus configureStreamsV2(const StreamConfiguration& in_requestedConfiguration,
+                                     ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return) override;
+#endif // CAMERA_V3_SUPPORT
     ScopedAStatus constructDefaultRequestSettings(RequestTemplate in_type,
                                                   CameraMetadata* _aidl_return) override;
     ScopedAStatus flush() override;
@@ -189,6 +194,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
                 mCameraId = cameraId;
         }
         void setExifMakeModel(const std::string& make, const std::string& model);
+        void setCroppingType(CroppingType type);
 
         // The remaining request list is returned for offline processing
         std::list<std::shared_ptr<HalRequest>> switchToOffline();
@@ -219,7 +225,7 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
         void clearIntermediateBuffers();
 
         const std::weak_ptr<OutputThreadInterface> mParent;
-        const CroppingType mCroppingType;
+        CroppingType mCroppingType;
         const common::V1_0::helper::CameraMetadata mCameraCharacteristics;
 
         mutable std::mutex mRequestListLock;       // Protect access to mRequestList,
@@ -349,6 +355,8 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
 
     void enqueueV4l2Frame(const std::shared_ptr<V4L2Frame>&);
     bool isNeedCheckIFrame = true;
+    mutable Mutex mLock;  // Protect all private members except otherwise noted
+
   private:
     bool initialize();
     // To init/close different version of output thread
@@ -421,12 +429,14 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
     // Protect (most of) HIDL interface methods from synchronized-entering
     mutable Mutex mInterfaceLock;
 
-    mutable Mutex mLock;  // Protect all private members except otherwise noted
     const std::shared_ptr<ICameraDeviceCallback> mCallback;
     const ExternalCameraConfig& mCfg;
     const common::V1_0::helper::CameraMetadata mCameraCharacteristics;
+    // actual supported formats
     const std::vector<SupportedV4L2Format> mSupportedFormats;
-    const CroppingType mCroppingType;
+    // supported + artificial added formats
+    const std::vector<SupportedV4L2Format> mSupportedAddFormats;
+    CroppingType mCroppingType;
     const std::string mCameraId;
 
     // Not protected by mLock, this is almost a const.
@@ -469,6 +479,12 @@ class ExternalCameraDeviceSession : public BnCameraDeviceSession, public OutputT
 
     std::mutex mInflightFramesLock;  // protect mInflightFrames
     std::unordered_set<uint32_t> mInflightFrames;
+
+    std::mutex mLastFinishedFrameLock;  // protect mLastestFrameLock
+    int mLastFinishedFrame = -1;
+    std::condition_variable mRequestDoneCond;  // signaled when a request is done
+    static const int kReqWaitTimeoutMs = 66; //66ms
+    static const int kReqWaitTimesWarn = 45;   // 66ms * 45 ~= 3 sec
 
     // Stream ID -> circulating buffers map
     std::map<int, CirculatingBuffers> mCirculatingBuffers;

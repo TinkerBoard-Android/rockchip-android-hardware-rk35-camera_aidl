@@ -28,6 +28,8 @@
 #include <linux/videodev2.h>
 #include <regex>
 #include <set>
+#include <cutils/properties.h>
+#include "metadata_utils.h"
 
 namespace android {
 namespace hardware {
@@ -93,7 +95,10 @@ ndk::ScopedAStatus HdmiDevice::getResourceCost(CameraResourceCost* _aidl_return)
         return fromStatus(Status::ILLEGAL_ARGUMENT);
     }
 
-    _aidl_return->resourceCost = 100;
+    int32_t resourceCost = property_get_int32("persist.vendor.camera.cost", /*default*/10);
+
+    _aidl_return->resourceCost = resourceCost;
+
     return fromStatus(Status::OK);
 }
 
@@ -346,6 +351,10 @@ status_t HdmiDevice::initAvailableCapabilities(
     }
 
     std::vector<uint8_t> availableCapabilities;
+    int32_t systemCamera = property_get_int32("persist.vendor.camera.hdmi.system", /*default*/0);
+    if (systemCamera == 1) {
+        availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_SYSTEM_CAMERA);
+    }
     if (hasDepth) {
         availableCapabilities.push_back(ANDROID_REQUEST_AVAILABLE_CAPABILITIES_DEPTH_OUTPUT);
     }
@@ -1064,6 +1073,45 @@ binder_status_t HdmiDevice::dump(int fd, const char** args, uint32_t numArgs) {
 
     return session->dump(fd, args, numArgs);
 }
+
+#ifdef CAMERA_V3_SUPPORT
+// V3 method implementations
+ndk::ScopedAStatus HdmiDevice::constructDefaultRequestSettings(
+        RequestTemplate in_type,
+        CameraMetadata* _aidl_return) {
+    // For HDMI camera, delegate to the session's constructDefaultRequestSettings
+    std::shared_ptr<HdmiDeviceSession> session = mSession.lock();
+    if (session == nullptr) {
+        ALOGE("%s: No active session available", __FUNCTION__);
+        return fromStatus(Status::INTERNAL_ERROR);
+    }
+    return session->constructDefaultRequestSettings(in_type, _aidl_return);
+}
+
+ndk::ScopedAStatus HdmiDevice::isStreamCombinationWithSettingsSupported(
+        const StreamConfiguration& in_streams, bool* _aidl_return) {
+    // For HDMI camera, delegate to the existing method
+    return isStreamCombinationSupported(in_streams, _aidl_return);
+}
+
+ndk::ScopedAStatus HdmiDevice::getSessionCharacteristics(
+        const StreamConfiguration& in_sessionConfig, CameraMetadata* _aidl_return) {
+    CameraMetadataMap sessionMetadata;
+    camera_metadata_entry_t getZoomRatioRange = mCameraCharacteristics.find(ANDROID_CONTROL_ZOOM_RATIO_RANGE);
+    sessionMetadata[ANDROID_CONTROL_ZOOM_RATIO_RANGE] = getZoomRatioRange;
+
+    camera_metadata_entry_t getScalerAvailableMaxDigitalZoom = mCameraCharacteristics.find(ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM);
+    sessionMetadata[ANDROID_SCALER_AVAILABLE_MAX_DIGITAL_ZOOM] = getScalerAvailableMaxDigitalZoom;
+
+    auto maybeMetadata = serializeCameraMetadataMap(sessionMetadata);
+    if (!maybeMetadata.has_value()) {
+        ALOGE("%s: Failed to serialize metadata", __FUNCTION__);
+        return fromStatus(Status::INTERNAL_ERROR);
+    }
+    _aidl_return->metadata = std::move(maybeMetadata.value().metadata);
+    return ScopedAStatus::ok();
+}
+#endif // CAMERA_V3_SUPPORT
 
 }  // namespace implementation
 }  // namespace device

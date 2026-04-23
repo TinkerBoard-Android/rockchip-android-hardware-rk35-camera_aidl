@@ -87,6 +87,10 @@ class HdmiDeviceSession : public BnCameraDeviceSession, public OutputThreadInter
 
     ScopedAStatus configureStreams(const StreamConfiguration& in_requestedConfiguration,
                                    std::vector<HalStream>* _aidl_return) override;
+#ifdef CAMERA_V3_SUPPORT
+    ScopedAStatus configureStreamsV2(const StreamConfiguration& in_requestedConfiguration,
+                                     ::aidl::android::hardware::camera::device::ConfigureStreamsRet* _aidl_return) override;
+#endif // CAMERA_V3_SUPPORT
     ScopedAStatus constructDefaultRequestSettings(RequestTemplate in_type,
                                                   CameraMetadata* _aidl_return) override;
     ScopedAStatus flush() override;
@@ -306,6 +310,7 @@ class HdmiDeviceSession : public BnCameraDeviceSession, public OutputThreadInter
         nsecs_t  mLastFpsTime;
         float  mFps;
     };
+    mutable Mutex mLock;  // Protect all private members except otherwise noted
 
   private:
     bool initialize();
@@ -379,7 +384,6 @@ class HdmiDeviceSession : public BnCameraDeviceSession, public OutputThreadInter
     // Protect (most of) HIDL interface methods from synchronized-entering
     mutable Mutex mInterfaceLock;
 
-    mutable Mutex mLock;  // Protect all private members except otherwise noted
     const std::shared_ptr<ICameraDeviceCallback> mCallback;
     const HdmiConfig& mCfg;
     const common::V1_0::helper::CameraMetadata mCameraCharacteristics;
